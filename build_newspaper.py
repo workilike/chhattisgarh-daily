@@ -44,6 +44,7 @@ UI = {
         empty="आज इस खंड में कोई ख़बर नहीं मिली।",
         foot="सभी शीर्षक मूल प्रकाशकों से लिए गए हैं और उन्हीं की ख़बर से जुड़ते हैं। यह अंक हर सुबह अपने-आप बनता है।",
         more="आज की अन्य ख़बरें",
+        pics="तस्वीरों में",
         hl="hi", ceid="IN:hi",
         months=["जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई",
                 "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर"],
@@ -57,6 +58,7 @@ UI = {
         empty="No stories found in this section today.",
         foot="All headlines come from their original publishers and link to their reports. This edition is compiled automatically every morning.",
         more="More from today",
+        pics="In pictures",
         hl="en", ceid="IN:en",
         months=["January", "February", "March", "April", "May", "June", "July",
                 "August", "September", "October", "November", "December"],
@@ -116,6 +118,133 @@ def collect(lang):
     return result
 
 
+
+# ------------------------------------------------------- publisher photo feeds
+# Newspapers that gave permission to show their photos. Put a feed address OR a
+# normal news-section page address; the script finds the feed on its own.
+# (name, edition language, address, True only if the feed is already 100% Chhattisgarh news.
+#  False = keep only stories that mention Chhattisgarh or its cities)
+PHOTO_SOURCES = [
+    ("Patrika", "hi", "https://www.patrika.com/chhattisgarh-news", False),
+    ("Haribhoomi", "hi", "https://www.haribhoomi.com/state-local/chhattishgarh/news", False),
+    ("Prabhat Khabar", "hi", "https://www.prabhatkhabar.com/chhattisgarh", False),
+    ("Loktej", "en", "https://english.loktej.com/tag/310/rss", True),
+]
+CG_WORDS = ["छत्तीसगढ़", "छत्तीसगढ", "रायपुर", "भिलाई", "दुर्ग", "बिलासपुर", "बस्तर", "रायगढ़", "कोरबा",
+            "chhattisgarh", "raipur", "bhilai", "durg", "bilaspur", "bastar", "raigarh", "korba"]
+IMG_RE = re.compile(r"<img[^>]+src=[\"']([^\"']+)[\"']", re.I)
+LINK_TAG_RE = re.compile(r"<link[^>]+>", re.I)
+MAX_PHOTOS_PER_SOURCE = 8
+
+
+def _get(url, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ChhattisgarhDaily/1.0",
+                                               "Accept-Language": "hi,en;q=0.8"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _is_feed(data):
+    head = data[:3000]
+    return b"<rss" in head or b"<feed" in head or b"<rdf:RDF" in head
+
+
+def find_feed(url):
+    data = _get(url)
+    if _is_feed(data):
+        return data
+    page = data.decode("utf-8", "ignore")
+    for tag in LINK_TAG_RE.findall(page):
+        if re.search(r"type=[\"']application/(rss|atom)\+xml", tag, re.I):
+            m = re.search(r"href=[\"']([^\"']+)", tag)
+            if m:
+                return _get(urllib.parse.urljoin(url, html.unescape(m.group(1))))
+    raise ValueError("no news feed found on that page")
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _parse_when(text):
+    if not text:
+        return None
+    try:
+        return parsedate_to_datetime(text).astimezone(IST)
+    except Exception:
+        pass
+    try:
+        d = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=IST)).astimezone(IST)
+    except Exception:
+        return None
+
+
+def parse_photo_feed(data, source, cg_only):
+    root = ET.fromstring(data)
+    out = []
+    for el in root.iter():
+        if _local(el.tag) not in ("item", "entry"):
+            continue
+        title = link = desc = when_s = img = ""
+        for c in el:
+            n = _local(c.tag)
+            if n in ("content", "thumbnail", "enclosure", "image") and c.get("url"):
+                typ = (c.get("type") or "").lower()
+                if not img and (typ.startswith("image") or n in ("thumbnail", "image")
+                                or re.search(r"\.(jpe?g|png|webp)(\?|$)", c.get("url"), re.I)):
+                    img = c.get("url")
+            elif n == "title":
+                title = (c.text or "").strip()
+            elif n == "link":
+                if not link:
+                    link = (c.get("href") or c.text or "").strip()
+            elif n in ("description", "summary", "content", "encoded"):
+                desc += c.text or ""
+            elif n in ("pubDate", "published", "updated", "date"):
+                when_s = when_s or (c.text or "")
+        if not img:
+            m = IMG_RE.search(html.unescape(desc)) or IMG_RE.search(desc)
+            img = m.group(1) if m else ""
+        if not (title and link and img):
+            continue
+        img = urllib.parse.urljoin(link, html.unescape(img)).replace("http://", "https://", 1)
+        title = html.unescape(title)
+        if not cg_only:
+            text = (title + " " + desc).lower()
+            if not any(w in text for w in CG_WORDS):
+                continue
+        when = _parse_when(when_s)
+        if when and datetime.now(IST) - when > timedelta(days=3):
+            continue
+        out.append({"title": title, "link": link, "source": source, "when": when, "image": img})
+    out.sort(key=lambda x: x["when"] or datetime.min.replace(tzinfo=IST), reverse=True)
+    return out[:MAX_PHOTOS_PER_SOURCE]
+
+
+def collect_photos(lang):
+    lists = []
+    for name, l, url, cg_only in PHOTO_SOURCES:
+        if l != lang:
+            continue
+        try:
+            items = parse_photo_feed(find_feed(url), name, cg_only)
+            print(f"[photos] {name}: {len(items)} stories with photos")
+            lists.append(items)
+        except Exception as e:  # a broken source must never break the edition
+            print(f"[warn] photos {name}: {e}", file=sys.stderr)
+    merged, seen, i = [], set(), 0
+    while any(i < len(x) for x in lists):  # take turns between newspapers
+        for x in lists:
+            if i < len(x):
+                key = re.sub(r"\W+", "", x[i]["title"].lower())[:60]
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(x[i])
+        i += 1
+    return merged
+
+
 # ----------------------------------------------------------------- rendering
 CSS = """
 :root{--paper:#f4f6f0;--ink:#1c211b;--mute:#5d665a;--rule:#cfd6c8;--red:#a3341f;--green:#2e5a38;--card:#fbfcf8}
@@ -132,6 +261,13 @@ header.mast{border-bottom:6px solid var(--green);background:var(--card)}
 .bar nav a{color:var(--green);font-weight:600}
 h1.name{margin:6px 0 2px;text-align:center;font:700 clamp(38px,8vw,76px)/1.15 'Noto Serif Devanagari','Source Serif 4',Georgia,serif;color:var(--red);letter-spacing:-.01em}
 .tag{text-align:center;margin:0 0 16px;color:var(--mute);font-size:16px}
+.lead img,.card img{width:100%;display:block;object-fit:cover;background:#dbe2d2}
+.lead img{aspect-ratio:16/9;margin-bottom:12px}
+.card{display:block}
+.card img{aspect-ratio:16/10;margin-bottom:8px}
+.sec.wide{grid-column:1/-1}
+.pics{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:22px 26px;padding-top:14px}
+.banner{display:block;width:100%;height:clamp(84px,14vw,150px)}
 .dateline{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--rule);padding:8px 0 10px;font-size:15px;font-weight:600}
 .front{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:36px;padding:28px 0 8px}
 .lead h2{font:700 clamp(28px,4.6vw,42px)/1.3 'Noto Serif Devanagari','Source Serif 4',Georgia,serif;margin:0 0 10px}
@@ -149,6 +285,25 @@ section.sec h3.sh{margin:0 0 4px;padding-bottom:6px;border-bottom:3px solid var(
 footer{border-top:1px solid var(--rule);padding:20px 0 40px;color:var(--mute);font-size:14px}
 @media(max-width:780px){.front{grid-template-columns:1fr;gap:10px}.side{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:14px}}
 """
+
+
+BANNER = """<svg class="banner" viewBox="0 0 1200 150" preserveAspectRatio="xMidYMax slice" role="img" aria-label="Illustration of Chhattisgarh: hills, sal forest and paddy fields" xmlns="http://www.w3.org/2000/svg">
+<rect width="1200" height="150" fill="#e3ecd8"/>
+<circle cx="930" cy="58" r="30" fill="#a3341f"/>
+<path d="M0 100 L120 52 L230 92 L360 40 L500 96 L640 56 L780 98 L920 62 L1060 94 L1200 58 L1200 150 L0 150Z" fill="#a9bf9d"/>
+<path d="M0 118 L160 80 L300 112 L460 74 L620 114 L790 82 L950 116 L1100 84 L1200 108 L1200 150 L0 150Z" fill="#6f9a73"/>
+<defs><g id="t"><rect x="-2" y="0" width="4" height="26"/><ellipse cx="0" cy="-6" rx="13" ry="20"/></g></defs>
+<g fill="#2e5a38">
+<use href="#t" x="90" y="100"/><use href="#t" x="140" y="106" transform="translate(0 -4)"/>
+<use href="#t" x="330" y="104"/><use href="#t" x="372" y="108"/><use href="#t" x="410" y="102"/>
+<use href="#t" x="640" y="106"/><use href="#t" x="684" y="102"/>
+<use href="#t" x="1010" y="104"/><use href="#t" x="1056" y="108"/><use href="#t" x="1100" y="102"/>
+</g>
+<rect y="124" width="1200" height="26" fill="#2e5a38"/>
+<g stroke="#a9c27a" stroke-width="2" fill="none" opacity=".8">
+<path d="M0 132 Q300 126 600 132 T1200 132"/><path d="M0 141 Q300 135 600 141 T1200 141"/>
+</g>
+</svg>"""
 
 FONTS = ("https://fonts.googleapis.com/css2?family=Hind:wght@400;600"
          "&family=Noto+Serif+Devanagari:wght@600;700&family=Source+Serif+4:wght@600;700&display=swap")
@@ -176,27 +331,44 @@ def li(it):
             f"<span class='t'>{esc(it['title'])}</span>{meta(it)}</a></li>")
 
 
+def pic(it):
+    if not it.get("image"):
+        return ""
+    return (f"<img src='{esc(it['image'])}' alt='' loading='lazy' referrerpolicy='no-referrer' "
+            f"onerror=\"this.remove()\">")
+
+
+def card(it):
+    return (f"<a class='card' href='{esc(it['link'])}' target='_blank' rel='noopener noreferrer'>"
+            f"{pic(it)}<span class='t'>{esc(it['title'])}</span>{meta(it)}</a>")
+
+
 def nice_date(d, lang):
     u = UI[lang]
     return f"{u['days'][d.weekday()]}, {d.day} {u['months'][d.month - 1]} {d.year}"
 
 
-def render(lang, data, now, base=""):
+def render(lang, data, now, base="", photos=None):
     u = UI[lang]
+    photos = photos or []
     other = "en.html" if lang == "hi" else "index.html"
     top = next((items for sid, _, items in data if sid == "top"), [])
-    lead = top[0] if top else None
-    side = top[1:6]
-    more = top[6:]
+    if photos:
+        lead, side, more = photos[0], top[:5], top[5:]
+    else:
+        lead, side, more = (top[0] if top else None), top[1:6], top[6:]
 
     front = ""
     if lead:
         front = (f"<div class='front'><article class='lead'>"
                  f"<a href='{esc(lead['link'])}' target='_blank' rel='noopener noreferrer'>"
-                 f"<h2>{esc(lead['title'])}</h2>{meta(lead)}</a></article>"
+                 f"{pic(lead)}<h2>{esc(lead['title'])}</h2>{meta(lead)}</a></article>"
                  f"<aside class='side'><ul class='list'>{''.join(li(i) for i in side)}</ul></aside></div>")
 
     blocks = []
+    if photos[1:10]:
+        cards = ''.join(card(i) for i in photos[1:10])
+        blocks.append(f"<section class='sec wide'><h3 class='sh'>{esc(u['pics'])}</h3><div class='pics'>{cards}</div></section>")
     if more:
         blocks.append(f"<section class='sec'><h3 class='sh'>{esc(u['more'])}</h3>"
                       f"<ul class='list'>{''.join(li(i) for i in more)}</ul></section>")
@@ -221,7 +393,7 @@ def render(lang, data, now, base=""):
 <h1 class="name">{esc(SITE_NAME[lang])}</h1>
 <p class="tag">{esc(u['tag'])}</p>
 <div class="dateline"><span>{esc(nice_date(now, lang))}</span><span>{esc(u['updated'])}: {now.strftime('%H:%M')} IST</span></div>
-</div></header>
+</div>{BANNER}</header>
 <main class="wrap">{front}<div class="grid">{''.join(blocks)}</div></main>
 <footer><div class="wrap">{esc(u['foot'])}</div></footer>
 </body></html>"""
@@ -259,12 +431,13 @@ def main():
     built = 0
     for lang, latest in (("hi", "index.html"), ("en", "en.html")):
         data = collect(lang)
-        total = sum(len(items) for _, _, items in data)
+        photos = collect_photos(lang)
+        total = sum(len(items) for _, _, items in data) + len(photos)
         if total == 0:
             print(f"[error] no stories for {lang}; keeping the previous edition", file=sys.stderr)
             continue
-        (OUT / latest).write_text(render(lang, data, now), encoding="utf-8")
-        (OUT / "archive" / f"{stamp}-{lang}.html").write_text(render(lang, data, now, base="../"), encoding="utf-8")
+        (OUT / latest).write_text(render(lang, data, now, photos=photos), encoding="utf-8")
+        (OUT / "archive" / f"{stamp}-{lang}.html").write_text(render(lang, data, now, base="../", photos=photos), encoding="utf-8")
         print(f"{lang}: {total} stories")
         built += 1
     (OUT / "archive.html").write_text(render_archive(now), encoding="utf-8")
