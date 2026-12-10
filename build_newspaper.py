@@ -5,9 +5,11 @@ Uses only the Python standard library. News comes from Google News RSS
 (headlines + links to the original publishers). Output goes to ./docs,
 which GitHub Pages serves.
 """
+import csv
 import hashlib
 import html
 import json
+import os
 import re
 import sys
 import time
@@ -21,6 +23,19 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 # ----------------------------------------------------------------- settings
+
+# ------------------------------------------------------------------ choices
+# Written permission from these newspapers: their stories may be rewritten and shown without
+# their name. Set ANONYMOUS_SOURCES to False to show names and credit again.
+ANONYMOUS_SOURCES = True
+ANON_PAPERS = {"Patrika", "Haribhoomi", "Prabhat Khabar", "Dainik Bhaskar", "Naidunia", "Deshbandhu", "IBC24"}
+# Rewrite headlines and stories in clear wording using Claude (needs ANTHROPIC_API_KEY, see setup).
+REWRITE = True
+MODEL = "claude-haiku-5-5"
+API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+
+SITE_URL = "https://workilike.github.io/chhattisgarh-daily/"   # your site address
+
 SITE_NAME = {"hi": "छत्तीसगढ़ डेली", "en": "Chhattisgarh Daily"}
 OUT = Path("docs")
 MAX_PER_SECTION = 8
@@ -66,6 +81,11 @@ UI = {
         pics="तस्वीरों में",
         credit="यह खबर {source} से ली गई है। सर्वाधिकार {source} के पास सुरक्षित हैं।",
         orig="मूल खबर यहाँ पढ़ें",
+        compiled="ख़बरें छत्तीसगढ़ के स्थानीय अख़बारों से संकलित।",
+        wa="WhatsApp", wa_share="WhatsApp पर शेयर करें", wa_short="*छत्तीसगढ़ डेली* | आज की ताज़ा खबरें पढ़ें:",
+        wa_open="WhatsApp में भेजें", wa_copy="पूरा संदेश कॉपी करें", wa_copied="कॉपी हो गया ✓",
+        wa_title="WhatsApp ग्रुप के लिए आज का संदेश", wa_help="कॉपी करें, फिर अपने ग्रुप में चिपकाकर भेजें। या सीधे WhatsApp खोलें और ग्रुप चुनें।",
+        wa_full="पूरा अंक",
         f_paper="अखबार", all_papers="सभी अखबार", f_city="शहर", all_cities="सभी शहर",
         home="होम पर लौटें",
         hl="hi", ceid="IN:hi",
@@ -84,6 +104,11 @@ UI = {
         pics="In pictures",
         credit="This story is from {source}. All rights remain with {source}.",
         orig="Read the original report",
+        compiled="News compiled from local newspapers across Chhattisgarh.",
+        wa="WhatsApp", wa_share="Share on WhatsApp", wa_short="*Chhattisgarh Daily* | Read today's top stories:",
+        wa_open="Send on WhatsApp", wa_copy="Copy full message", wa_copied="Copied ✓",
+        wa_title="Today's message for your WhatsApp group", wa_help="Copy it and paste it into your group. Or open WhatsApp directly and pick the group.",
+        wa_full="Full edition",
         f_paper="Newspaper", all_papers="All newspapers", f_city="City", all_cities="All cities",
         home="Back to home",
         hl="en", ceid="IN:en",
@@ -346,6 +371,9 @@ def collect_photos(lang):
             lists.append(items)
         except Exception as e:  # a broken source must never break the edition
             print(f"[warn] photos {name}: {e}", file=sys.stderr)
+    for lst in lists:
+        for it in lst:
+            it["anon"] = bool(ANONYMOUS_SOURCES and it["source"] in ANON_PAPERS)
     merged, seen, i = [], set(), 0
     while any(i < len(x) for x in lists):  # take turns between newspapers
         for x in lists:
@@ -544,6 +572,53 @@ def paragraphs_from_html(page):
     return paras if len(" ".join(paras)) >= 400 else None
 
 
+def _digits(text):
+    return set(re.findall(r"\d+", text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))))
+
+
+def rewrite_story(title, paras, lang):
+    """Rewrite headline (and story) with Claude. Returns (headline, paragraphs or None) or None."""
+    name = "Hindi" if lang == "hi" else "English"
+    system = (f"You are the copy editor of a Chhattisgarh daily news website. Rewrite the news item below in clear, "
+              f"natural {name} for general readers. Rules: keep every fact exactly as in the original (names, numbers, "
+              f"dates, places, quotes' meaning); never add facts, opinions or details that are not in the original; "
+              f"never mention any newspaper, agency, reporter, website or 'reports say' phrases; drop bylines, "
+              f"datelines, ads and 'read more' lines. Write a better, accurate headline (max 100 characters, no "
+              f"clickbait) and, if story text is given, short readable paragraphs. Reply with ONLY JSON: "
+              f'{{"headline": "...", "paragraphs": ["...", "..."]}} (use an empty list if no story text was given).')
+    user = "HEADLINE: " + title + ("\n\nSTORY:\n" + "\n".join(paras) if paras else "")
+    body = json.dumps({"model": MODEL, "max_tokens": 3000, "system": system,
+                       "messages": [{"role": "user", "content": user}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, headers={
+        "x-api-key": API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                text = json.loads(r.read())["content"][0]["text"]
+            break
+        except Exception as e:
+            if attempt == 2:
+                print(f"[warn] rewrite failed: {e}", file=sys.stderr)
+                return None
+            time.sleep(5 * (attempt + 1))
+    try:
+        data = json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip())
+        head = str(data["headline"]).strip()
+        out = [str(x).strip() for x in data.get("paragraphs", []) if str(x).strip()]
+    except Exception:
+        print("[warn] rewrite gave unreadable answer", file=sys.stderr)
+        return None
+    if not (8 <= len(head) <= 220):
+        return None
+    if paras and not out:
+        return None
+    # safety check: the rewrite must not contain numbers that are not in the original
+    if not _digits(" ".join([head] + out)) <= _digits(" ".join([title] + (paras or []))):
+        print("[warn] rewrite changed numbers; keeping original wording", file=sys.stderr)
+        return None
+    return head, (out or None)
+
+
 def render_story(lang, it, paras):
     u = UI[lang]
     home = "index.html" if lang == "hi" else "en.html"
@@ -551,7 +626,16 @@ def render_story(lang, it, paras):
     img = (f"<img src='{esc(it['image'])}' alt='' referrerpolicy='no-referrer' onerror=\"this.remove()\">"
            if it.get("image") else "")
     when = f"{nice_date(it['when'], lang)}, {hhmm(it['when'])}" if it.get("when") else ""
-    credit = esc(u["credit"].format(source=it["source"]))
+    sid = hashlib.sha1(it["link"].encode()).hexdigest()[:12]
+    wa_text = urllib.parse.quote(f"{it['title']}\n{SITE_URL}story/{sid}.html")
+    share = f"<a class='wa' href='https://wa.me/?text={wa_text}' target='_blank' rel='noopener noreferrer'>{esc(u['wa_share'])}</a>"
+    if it.get("anon"):
+        meta_html = f"<div class='meta'>{esc(when)}</div>" if when else ""
+        end = f"<div class='credit'><p>{esc(u['compiled'])}</p></div>"
+    else:
+        meta_html = f"<div class='meta'><b>{esc(it['source'])}</b>{' &nbsp;|&nbsp; ' + esc(when) if when else ''}</div>"
+        end = (f"<div class='credit'><p>{esc(u['credit'].format(source=it['source']))}</p>"
+               f"<p><a href=\"{esc(it['link'])}\" target=\"_blank\" rel=\"noopener noreferrer\"><b>{esc(u['orig'])}</b></a></p></div>")
     return f"""<!doctype html>
 <html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -563,36 +647,70 @@ def render_story(lang, it, paras):
 <nav><a href="../{home}">{esc(u['home'])}</a></nav></div></div></header>
 <main class="wrap"><article class="story">
 <h1>{esc(it['title'])}</h1>
-<div class="meta"><b>{esc(it['source'])}</b>{' &nbsp;|&nbsp; ' + esc(when) if when else ''}</div>
+{meta_html}
 {img}{body}
-<div class="credit"><p>{credit}</p>
-<p><a href="{esc(it['link'])}" target="_blank" rel="noopener noreferrer"><b>{esc(u['orig'])}</b></a></p></div>
+{share}
+{end}
 </article></main></body></html>"""
 
 
 def build_story_pages(items, lang):
     d = OUT / "story"
     d.mkdir(parents=True, exist_ok=True)
+    tfile = d / "titles.json"
+    try:
+        titles = json.loads(tfile.read_text(encoding="utf-8"))
+    except Exception:
+        titles = {}
+    rewriting = bool(REWRITE and API_KEY)
+    if ANONYMOUS_SOURCES and REWRITE and not API_KEY:
+        print("[warn] ANTHROPIC_API_KEY is not set: stories are shown in their original wording", file=sys.stderr)
+    records = []
     for it in items:
+        sid = hashlib.sha1(it["link"].encode()).hexdigest()[:12]
+        anon = it.get("anon")
+        f = d / f"{sid}.html"
+        wants_rewrite = anon and rewriting
+        if f.exists() and (not wants_rewrite or sid in titles):
+            it["page"] = f"story/{sid}.html"
+            if anon and sid in titles:
+                it["title"] = titles[sid]
+            continue
         if not it.get("full"):
             continue
-        sid = hashlib.sha1(it["link"].encode()).hexdigest()[:12]
-        f = d / f"{sid}.html"
-        if not f.exists():
-            try:
-                paras = it.get("paras")
-                if "paras" not in it:
-                    time.sleep(1)
-                    paras = extract_article(it["link"])
-            except Exception as e:
-                print(f"[warn] story {it['source']}: {e}", file=sys.stderr)
-                continue
-            if not paras:
-                print(f"[info] story kept as a link (text not readable): {it['link']}")
-                continue
-            f.write_text(render_story(lang, it, paras), encoding="utf-8")
-            print(f"[story] saved: {it['title'][:50]}")
+        try:
+            paras = it.get("paras")
+            if "paras" not in it:
+                time.sleep(1)
+                paras = extract_article(it["link"])
+        except Exception as e:
+            print(f"[warn] story: {e}", file=sys.stderr)
+            continue
+        if not paras:
+            print(f"[info] story not readable, skipped: {it['link']}")
+            continue
+        original = it["title"]
+        if wants_rewrite:
+            res = rewrite_story(original, paras, lang)
+            if res:
+                it["title"], new_paras = res
+                paras = new_paras or paras
+                titles[sid] = it["title"]
+        f.write_text(render_story(lang, it, paras), encoding="utf-8")
         it["page"] = f"story/{sid}.html"
+        records.append([sid, it["source"], it["link"], original])
+        print(f"[story] saved: {it['title'][:50]}")
+    tfile.write_text(json.dumps(titles, ensure_ascii=False), encoding="utf-8")
+    if records:
+        rdir = Path("records")
+        rdir.mkdir(exist_ok=True)
+        rf = rdir / f"{datetime.now(IST).strftime('%Y-%m-%d')}-{lang}.csv"
+        new = not rf.exists()
+        with rf.open("a", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            if new:
+                w.writerow(["story_page", "newspaper", "original_link", "original_headline"])
+            w.writerows(records)
 
 
 # ----------------------------------------------------------------- rendering
@@ -628,6 +746,9 @@ h1.name{margin:6px 0 2px;text-align:center;font:700 clamp(38px,8vw,76px)/1.15 'N
 .filters label{font-size:15px;color:var(--mute)}
 .filters select{margin-left:8px;font:inherit;padding:6px 10px;border:1px solid var(--rule);background:var(--card);color:var(--ink);border-radius:4px;max-width:62vw}
 [hidden]{display:none!important}
+.wa{display:inline-block;margin-top:14px;padding:9px 18px;background:#1f7a4d;color:#fff!important;border-radius:4px;font-weight:600;font-size:16px;border:0;cursor:pointer;font-family:inherit}
+.wa.alt{background:var(--card);color:var(--green)!important;border:1px solid var(--green)}
+textarea.msg{width:100%;min-height:260px;padding:12px;font:15px/1.6 'Hind',system-ui,sans-serif;border:1px solid var(--rule);background:var(--card);color:var(--ink);border-radius:4px}
 .banner{display:block;width:100%;height:clamp(84px,14vw,150px)}
 .dateline{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--rule);padding:8px 0 10px;font-size:15px;font-weight:600}
 .front{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:36px;padding:28px 0 8px}
@@ -671,13 +792,13 @@ FONTS = ("https://fonts.googleapis.com/css2?family=Hind:wght@400;600"
 
 
 FILTER_JS = """<script>
-(function(){var fs=document.getElementById('fs'),fp=document.getElementById('fp');if(!fs||!fp)return;
-function run(){var s=fs.value,p=fp.value;
+(function(){var fs=document.getElementById('fs'),fp=document.getElementById('fp');if(!fp)return;
+function run(){var s=fs?fs.value:'',p=fp.value;
 document.querySelectorAll('.fi').forEach(function(e){e.hidden=!((!s||e.dataset.s===s)&&(!p||e.dataset.p===p));});
 document.querySelectorAll('section.sec').forEach(function(c){var a=c.querySelectorAll('.fi');if(!a.length)return;
 var any=false;a.forEach(function(e){if(!e.hidden)any=true;});c.hidden=!any;});
 var f=document.querySelector('.front');if(f){f.hidden=(s||p)&&!f.querySelector('.fi:not([hidden])');}}
-fs.onchange=run;fp.onchange=run;})();
+if(fs)fs.onchange=run;fp.onchange=run;})();
 </script>"""
 
 
@@ -691,7 +812,7 @@ def hhmm(w):
 
 def meta(it):
     parts = []
-    if it["source"]:
+    if it.get("source") and not it.get("anon"):
         parts.append(f"<b>{esc(it['source'])}</b>")
     if it.get("place"):
         parts.append(esc(it["place"]))
@@ -701,7 +822,8 @@ def meta(it):
 
 
 def fa(it):
-    return f" data-s='{esc(it.get('source', ''))}' data-p='{esc(it.get('place', ''))}'"
+    src = "" if it.get("anon") else it.get("source", "")
+    return f" data-s='{esc(src)}' data-p='{esc(it.get('place', ''))}'"
 
 
 def li(it):
@@ -754,7 +876,7 @@ def render(lang, data, now, base="", photos=None):
 
     srcs, places = {}, {}
     for it in list(photos) + [i for _, _, items in data for i in items]:
-        if it.get("source"):
+        if it.get("source") and not it.get("anon"):
             srcs[it["source"]] = srcs.get(it["source"], 0) + 1
         if it.get("place"):
             places[it["place"]] = places.get(it["place"], 0) + 1
@@ -763,8 +885,9 @@ def render(lang, data, now, base="", photos=None):
         return "".join(f"<option value='{esc(k)}'>{esc(k)} ({v})</option>"
                        for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))[:60])
 
-    filters = (f"<div class='filters'><label>{esc(u['f_paper'])}<select id='fs'>"
-               f"<option value=''>{esc(u['all_papers'])}</option>{opts(srcs)}</select></label>"
+    paper = (f"<label>{esc(u['f_paper'])}<select id='fs'>"
+             f"<option value=''>{esc(u['all_papers'])}</option>{opts(srcs)}</select></label>") if srcs else ""
+    filters = (f"<div class='filters'>{paper}"
                f"<label>{esc(u['f_city'])}<select id='fp'><option value=''>{esc(u['all_cities'])}</option>"
                f"{opts(places)}</select></label></div>")
 
@@ -794,7 +917,7 @@ def render(lang, data, now, base="", photos=None):
 <style>{CSS}</style></head><body>
 <header class="mast"><div class="wrap">
 <div class="bar"><span>{esc(SITE_NAME[lang])}</span>
-<nav><a href="{base}{other}">{esc(u['other'])}</a><a href="{base}archive.html">{esc(u['archive'])}</a></nav></div>
+<nav><a href="{base}{other}">{esc(u['other'])}</a><a href="{base}share.html">{esc(u['wa'])}</a><a href="{base}archive.html">{esc(u['archive'])}</a></nav></div>
 <h1 class="name">{esc(SITE_NAME[lang])}</h1>
 <p class="tag">{esc(u['tag'])}</p>
 <div class="dateline"><span>{esc(nice_date(now, lang))}</span><span>{esc(u['updated'])}: {now.strftime('%H:%M')} IST</span></div>
@@ -829,25 +952,277 @@ def render_archive(now):
 <main class="wrap"><ul class="list" style="padding:24px 0 40px">{''.join(items)}</ul></main></body></html>"""
 
 
+
+
+# ----------------------------------------------------------- Instagram posts
+IG_W, IG_H = 1080, 1350  # 4:5 portrait, the best size for Instagram feeds
+IG_DEV_FONTS = ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf"]
+IG_LAT_FONTS = ["/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+IG_BASE_TAGS = ["#छत्तीसगढ़", "#छत्तीसगढ़न्यूज़", "#ChhattisgarhNews", "#Chhattisgarh", "#CGNews", "#आजकीखबर"]
+_font_cache = {}
+
+
+def _ig_font(kind, size):
+    from PIL import ImageFont
+    key = (kind, size)
+    if key not in _font_cache:
+        for path in (IG_DEV_FONTS if kind == "D" else IG_LAT_FONTS):
+            try:
+                _font_cache[key] = ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.RAQM)
+                break
+            except Exception:
+                continue
+        else:
+            raise RuntimeError("fonts for Instagram images are not installed")
+    return _font_cache[key]
+
+
+def _runs(text):
+    out = []
+    for ch in text:
+        k = "L" if ("a" <= ch <= "z" or "A" <= ch <= "Z") else "D"
+        if out and out[-1][0] == k:
+            out[-1][1] += ch
+        else:
+            out.append([k, ch])
+    return out
+
+
+def _tw(text, size):
+    return sum(_ig_font(k, size).getlength(t) for k, t in _runs(text))
+
+
+def _draw(d, x, baseline, text, size, fill):
+    for k, t in _runs(text):
+        f = _ig_font(k, size)
+        d.text((x, baseline), t, font=f, fill=fill, anchor="ls")
+        x += f.getlength(t)
+
+
+def _wrap(text, size, maxw):
+    lines, cur = [], ""
+    for w in text.split():
+        trial = (cur + " " + w).strip()
+        if _tw(trial, size) <= maxw or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _cover_fit(img, W, H):
+    from PIL import Image
+    sc = max(W / img.width, H / img.height)
+    img = img.resize((int(img.width * sc) + 1, int(img.height * sc) + 1), Image.LANCZOS)
+    x, y = (img.width - W) // 2, (img.height - H) // 2
+    return img.crop((x, y, x + W, y + H))
+
+
+def _ig_story_card(it, n, total, date_text):
+    from PIL import Image, ImageDraw
+    import io
+    base = Image.new("RGB", (IG_W, IG_H), (30, 55, 38))
+    try:
+        base = _cover_fit(Image.open(io.BytesIO(_get(it["image"]))).convert("RGB"), IG_W, IG_H)
+    except Exception as e:
+        print(f"[warn] instagram photo: {e}", file=sys.stderr)
+    grad = Image.linear_gradient("L").resize((IG_W, IG_H))
+    alpha = grad.point(lambda v: int(max(0.0, (v / 255 - 0.28) / 0.72) ** 1.2 * 240))
+    shade = Image.new("RGBA", (IG_W, IG_H), (8, 18, 10, 0))
+    shade.putalpha(alpha)
+    img = Image.alpha_composite(base.convert("RGBA"), shade).convert("RGB")
+    d = ImageDraw.Draw(img)
+    # tag chip (city) and counter
+    tag = it.get("place") or "छत्तीसगढ़"
+    cw = _tw(tag, 34) + 44
+    d.rounded_rectangle((48, 48, 48 + cw, 112), radius=10, fill=(163, 52, 31))
+    _draw(d, 70, 92, tag, 34, (255, 255, 255))
+    ctr = f"{n}/{total}"
+    _draw(d, IG_W - 48 - _tw(ctr, 34), 92, ctr, 34, (255, 255, 255))
+    # headline, bottom-anchored
+    maxw = IG_W - 120
+    for size in (70, 64, 58, 52, 48, 44):
+        lines = _wrap(it["title"], size, maxw)
+        if len(lines) <= 6:
+            break
+    lines = lines[:6]
+    lh = int(size * 1.42)
+    y = IG_H - 190 - lh * (len(lines) - 1)
+    for ln in lines:
+        _draw(d, 60, y, ln, size, (255, 255, 255))
+        y += lh
+    # footer
+    d.rectangle((60, IG_H - 140, 60 + 90, IG_H - 134), fill=(163, 52, 31))
+    _draw(d, 60, IG_H - 78, SITE_NAME["hi"], 40, (255, 255, 255))
+    tail = "स्वाइप करें >>" if n < total else "पूरी खबरें: बायो में लिंक"
+    _draw(d, IG_W - 60 - _tw(tail, 32), IG_H - 78, tail, 32, (230, 236, 224))
+    if not it.get("anon") and it.get("source"):
+        _draw(d, 60, IG_H - 28, f"Source: {it['source']}", 24, (210, 218, 205))
+    return img
+
+
+def _ig_cover(count, date_text):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (IG_W, IG_H))
+    d = ImageDraw.Draw(img)
+    for yy in range(IG_H):  # green gradient
+        t = yy / IG_H
+        d.line((0, yy, IG_W, yy), fill=(int(46 - 24 * t), int(90 - 42 * t), int(56 - 28 * t)))
+    d.ellipse((720, 110, 900, 290), fill=(163, 52, 31))  # sun
+    d.polygon([(0, 1010), (180, 860), (340, 980), (520, 820), (700, 990), (900, 850), (1080, 960), (1080, 1350), (0, 1350)], fill=(84, 130, 90))
+    d.polygon([(0, 1110), (220, 980), (420, 1090), (640, 960), (860, 1080), (1080, 990), (1080, 1350), (0, 1350)], fill=(36, 74, 46))
+    d.rectangle((0, 1260, IG_W, IG_H), fill=(163, 52, 31))
+    title = SITE_NAME["hi"]
+    size = 150
+    while _tw(title, size) > IG_W - 120:
+        size -= 6
+    _draw(d, (IG_W - _tw(title, size)) // 2, 520, title, size, (255, 255, 255))
+    for txt, sz, yy in ((date_text, 46, 620), (f"आज की {count} बड़ी खबरें", 60, 730)):
+        _draw(d, (IG_W - _tw(txt, sz)) // 2, yy, txt, sz, (236, 242, 230))
+    sw = "स्वाइप करें >>"
+    _draw(d, (IG_W - _tw(sw, 40)) // 2, 1320, sw, 40, (255, 255, 255))
+    return img
+
+
+def make_instagram(photos, now):
+    """Make today's Instagram carousel (cover + up to 5 story cards) and a caption."""
+    items = [i for i in photos if i.get("image")][:5]
+    if not items:
+        return None
+    day = now.strftime("%Y-%m-%d")
+    out = OUT / "instagram" / day
+    out.mkdir(parents=True, exist_ok=True)
+    date_text = nice_date(now, "hi")
+    total = len(items) + 1
+    files = []
+    cover = _ig_cover(len(items), date_text)
+    cover.save(out / "01.jpg", quality=90)
+    files.append(f"instagram/{day}/01.jpg")
+    for n, it in enumerate(items, 2):
+        _ig_story_card(it, n, total, date_text).save(out / f"{n:02d}.jpg", quality=90)
+        files.append(f"instagram/{day}/{n:02d}.jpg")
+    places = []
+    for it in items:
+        pl = (it.get("place") or "").replace(" ", "").replace("-", "")
+        if pl and f"#{pl}" not in places:
+            places.append(f"#{pl}")
+    lines = [f"🗞️ {date_text} की बड़ी खबरें", ""]
+    lines += [f"{n}. {it['title']}" for n, it in enumerate(items, 1)]
+    lines += ["", "👉 पूरी खबरें पढ़ें: बायो में लिंक", "", " ".join(IG_BASE_TAGS + places[:10])]
+    caption = "\n".join(lines)
+    (out / "caption.txt").write_text(caption, encoding="utf-8")
+    # keep only the last 3 days of images
+    for old in sorted(p for p in (OUT / "instagram").iterdir() if p.is_dir())[:-3]:
+        for f in old.glob("*"):
+            f.unlink()
+        old.rmdir()
+    return {"files": files, "caption": caption, "date": date_text}
+
+
+def render_instagram(ig):
+    imgs = "".join(
+        f"<figure style='margin:0'><img src='{f}' alt='' style='width:100%;display:block;border:1px solid var(--rule)'>"
+        f"<a class='wa alt' href='{f}' download>डाउनलोड {n}</a></figure>" for n, f in enumerate(ig["files"], 1))
+    script = """<script>function copyMsg(id,b,done){var t=document.getElementById(id);t.select();
+try{navigator.clipboard.writeText(t.value);}catch(e){document.execCommand('copy');}
+var o=b.textContent;b.textContent=done;setTimeout(function(){b.textContent=o;},2000);}</script>"""
+    return f"""<!doctype html><html lang="hi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Instagram | Chhattisgarh Daily</title>
+<link rel="stylesheet" href="{FONTS}"><style>{CSS}
+.igrid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:18px;padding:18px 0}}</style></head><body>
+<header class="mast"><div class="wrap"><div class="bar"><span>Chhattisgarh Daily</span>
+<nav><a href="share.html">WhatsApp</a><a href="index.html">हिन्दी</a></div>
+<h1 class="name">Instagram</h1></div></header>
+<main class="wrap"><p class="meta" style="padding-top:20px">{esc(ig['date'])} | सभी फोटो डाउनलोड करें, Instagram में नई पोस्ट (carousel) बनाकर क्रम से चुनें, और नीचे का caption चिपकाएँ।</p>
+<div class="igrid">{imgs}</div>
+<textarea class="msg" id="cap" readonly>{esc(ig['caption'])}</textarea><br>
+<button class="wa" onclick="copyMsg('cap',this,'कॉपी हो गया ✓')">Caption कॉपी करें</button>
+<div style="height:40px"></div></main>{script}</body></html>"""
+
+
+# ------------------------------------------------------------- WhatsApp message
+def make_digest(lang, data, photos, now):
+    u = UI[lang]
+    top = next((items for sid, _, items in data if sid == "top"), [])
+    picks = [i for i in photos if i.get("page")][:7] + top[:3]
+    lines = [f"*{SITE_NAME[lang]}* | {nice_date(now, lang)}", u["tag"], ""]
+    for n, it in enumerate(picks[:10], 1):
+        url = SITE_URL + it["page"] if it.get("page") else it["link"]
+        lines += [f"{n}) {it['title']}", url, ""]
+    lines.append(f"{u['wa_full']}: {SITE_URL}{'index.html' if lang == 'hi' else 'en.html'}")
+    return "\n".join(lines)
+
+
+def render_share(digests, now):
+    blocks = []
+    for lang in ("hi", "en"):
+        if lang not in digests:
+            continue
+        u = UI[lang]
+        short = f"{u['wa_short']} {SITE_URL}{'index.html' if lang == 'hi' else 'en.html'}"
+        blocks.append(
+            f"<section style='padding:24px 0 8px'><h2 style='margin:0 0 6px'>{esc(u['wa_title'])}</h2>"
+            f"<p class='meta'>{esc(u['wa_help'])}</p>"
+            f"<textarea class='msg' id='m-{lang}' readonly>{esc(digests[lang])}</textarea><br>"
+            f"<button class='wa' onclick=\"copyMsg('m-{lang}',this,'{esc(u['wa_copied'])}')\">{esc(u['wa_copy'])}</button> "
+            f"<a class='wa alt' href='https://wa.me/?text={urllib.parse.quote(short)}' target='_blank' rel='noopener noreferrer'>{esc(u['wa_open'])}</a></section>")
+    script = """<script>function copyMsg(id,b,done){var t=document.getElementById(id);t.select();
+try{navigator.clipboard.writeText(t.value);}catch(e){document.execCommand('copy');}
+var o=b.textContent;b.textContent=done;setTimeout(function(){b.textContent=o;},2000);}</script>"""
+    return f"""<!doctype html><html lang="hi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>WhatsApp | Chhattisgarh Daily</title>
+<link rel="stylesheet" href="{FONTS}"><style>{CSS}</style></head><body>
+<header class="mast"><div class="wrap"><div class="bar"><span>Chhattisgarh Daily</span>
+<nav><a href="instagram.html">Instagram</a><a href="index.html">हिन्दी</a><a href="en.html">English</a></nav></div>
+<h1 class="name">WhatsApp</h1></div></header>
+<main class="wrap">{''.join(blocks)}</main>{script}</body></html>"""
+
+
 # ---------------------------------------------------------------------- main
 def main():
     now = datetime.now(IST)
     stamp = now.strftime("%Y-%m-%d")
     (OUT / "archive").mkdir(parents=True, exist_ok=True)
     built = 0
+    digests = {}
+    marker = OUT / ".anonymous_v1"
+    if ANONYMOUS_SOURCES and not marker.exists():  # one-time: remove older pages that showed newspaper names
+        for old in list((OUT / "story").glob("*.html")) + list((OUT / "archive").glob("*.html")):
+            old.unlink()
+        for old in (OUT / "story").glob("titles.json"):
+            old.unlink()
+        marker.write_text("")
     for lang, latest in (("hi", "index.html"), ("en", "en.html")):
         data = collect(lang)
         photos = collect_photos(lang)
         build_story_pages(photos[:25], lang)
+        photos = [i for i in photos[:25] if not i.get("anon") or i.get("page")]
         total = sum(len(items) for _, _, items in data) + len(photos)
         if total == 0:
             print(f"[error] no stories for {lang}; keeping the previous edition", file=sys.stderr)
             continue
+        digests[lang] = make_digest(lang, data, photos, now)
+        if lang == "hi":
+            try:
+                ig = make_instagram(photos, now)
+                if ig:
+                    (OUT / "instagram.html").write_text(render_instagram(ig), encoding="utf-8")
+                    print(f"instagram: {len(ig['files'])} images ready")
+            except Exception as e:  # never let Instagram images break the newspaper
+                print(f"[warn] instagram images skipped: {e}", file=sys.stderr)
         (OUT / latest).write_text(render(lang, data, now, photos=photos), encoding="utf-8")
         (OUT / "archive" / f"{stamp}-{lang}.html").write_text(render(lang, data, now, base="../", photos=photos), encoding="utf-8")
         print(f"{lang}: {total} stories")
         built += 1
     (OUT / "archive.html").write_text(render_archive(now), encoding="utf-8")
+    if digests:
+        (OUT / "share.html").write_text(render_share(digests, now), encoding="utf-8")
+        for lg, txt in digests.items():
+            (OUT / f"whatsapp-{lg}.txt").write_text(txt, encoding="utf-8")
     (OUT / ".nojekyll").write_text("")
     if built == 0:
         sys.exit(1)
