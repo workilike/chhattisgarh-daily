@@ -341,7 +341,7 @@ def collect_photos(lang):
             items = parse_photo_feed(find_feed(url), name, cg_only)
             for it in items:
                 it["full"] = full
-                it["place"] = (place[0] if lang == "hi" else place[1]) if place else ""
+                it["place"] = ((place[0] if lang == "hi" else place[1]) if place else "") or ""
             print(f"[photos] {name}: {len(items)} stories with photos")
             lists.append(items)
         except Exception as e:  # a broken source must never break the edition
@@ -682,7 +682,7 @@ fs.onchange=run;fp.onchange=run;})();
 
 
 def esc(s):
-    return html.escape(s, quote=True)
+    return html.escape("" if s is None else str(s), quote=True)
 
 
 def hhmm(w):
