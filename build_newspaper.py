@@ -383,6 +383,7 @@ def collect_photos(lang):
                     seen.add(key)
                     merged.append(x[i])
         i += 1
+    merged.sort(key=lambda x: x["when"] or datetime.min.replace(tzinfo=IST), reverse=True)  # newest first
     return merged
 
 
@@ -640,6 +641,9 @@ def render_story(lang, it, paras):
 <html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(it['title'])} | {esc(SITE_NAME[lang])}</title>
+<meta property="og:type" content="article"><meta property="og:title" content="{esc(it['title'])}">
+<meta property="og:site_name" content="{esc(SITE_NAME[lang])}">{f'<meta property="og:image" content="{esc(it["image"])}">' if it.get("image") else ''}
+<meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="{FONTS}">
 <style>{CSS}</style></head><body>
@@ -666,6 +670,7 @@ def build_story_pages(items, lang):
     if ANONYMOUS_SOURCES and REWRITE and not API_KEY:
         print("[warn] ANTHROPIC_API_KEY is not set: stories are shown in their original wording", file=sys.stderr)
     records = []
+    new_items = []
     for it in items:
         sid = hashlib.sha1(it["link"].encode()).hexdigest()[:12]
         anon = it.get("anon")
@@ -699,6 +704,7 @@ def build_story_pages(items, lang):
         f.write_text(render_story(lang, it, paras), encoding="utf-8")
         it["page"] = f"story/{sid}.html"
         records.append([sid, it["source"], it["link"], original])
+        new_items.append(it)
         print(f"[story] saved: {it['title'][:50]}")
     tfile.write_text(json.dumps(titles, ensure_ascii=False), encoding="utf-8")
     if records:
@@ -711,6 +717,7 @@ def build_story_pages(items, lang):
             if new:
                 w.writerow(["story_page", "newspaper", "original_link", "original_headline"])
             w.writerows(records)
+    return new_items
 
 
 # ----------------------------------------------------------------- rendering
@@ -959,6 +966,7 @@ IG_W, IG_H = 1080, 1350  # 4:5 portrait, the best size for Instagram feeds
 IG_DEV_FONTS = ["/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf"]
 IG_LAT_FONTS = ["/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+IG_HOURS_IST = (6, 18)  # new Instagram images are made once after each of these hours (India time)
 IG_BASE_TAGS = ["#छत्तीसगढ़", "#छत्तीसगढ़न्यूज़", "#ChhattisgarhNews", "#Chhattisgarh", "#CGNews", "#आजकीखबर"]
 _font_cache = {}
 
@@ -1094,16 +1102,23 @@ def make_instagram(photos, now):
     if not items:
         return None
     day = now.strftime("%Y-%m-%d")
+    slots = [h for h in IG_HOURS_IST if h <= now.hour]
+    if not slots:
+        return None
+    tag = f"{day}-{max(slots)}"
+    mark = OUT / "instagram" / ".last"
+    if mark.exists() and mark.read_text() == tag and (OUT / "instagram.html").exists():
+        return None  # this time slot already has its images
     out = OUT / "instagram" / day
     out.mkdir(parents=True, exist_ok=True)
     date_text = nice_date(now, "hi")
     total = len(items) + 1
     files = []
     cover = _ig_cover(len(items), date_text)
-    cover.save(out / "01.jpg", quality=90)
+    cover.save(out / "01.jpg", quality=82, optimize=True)
     files.append(f"instagram/{day}/01.jpg")
     for n, it in enumerate(items, 2):
-        _ig_story_card(it, n, total, date_text).save(out / f"{n:02d}.jpg", quality=90)
+        _ig_story_card(it, n, total, date_text).save(out / f"{n:02d}.jpg", quality=82, optimize=True)
         files.append(f"instagram/{day}/{n:02d}.jpg")
     places = []
     for it in items:
@@ -1120,12 +1135,13 @@ def make_instagram(photos, now):
         for f in old.glob("*"):
             f.unlink()
         old.rmdir()
-    return {"files": files, "caption": caption, "date": date_text}
+    mark.write_text(tag)
+    return {"files": files, "caption": caption, "date": date_text, "tag": tag}
 
 
 def render_instagram(ig):
     imgs = "".join(
-        f"<figure style='margin:0'><img src='{f}' alt='' style='width:100%;display:block;border:1px solid var(--rule)'>"
+        f"<figure style='margin:0'><img src='{f}?v={ig['tag']}' alt='' style='width:100%;display:block;border:1px solid var(--rule)'>"
         f"<a class='wa alt' href='{f}' download>डाउनलोड {n}</a></figure>" for n, f in enumerate(ig["files"], 1))
     script = """<script>function copyMsg(id,b,done){var t=document.getElementById(id);t.select();
 try{navigator.clipboard.writeText(t.value);}catch(e){document.execCommand('copy');}
@@ -1182,6 +1198,40 @@ var o=b.textContent;b.textContent=done;setTimeout(function(){b.textContent=o;},2
 <main class="wrap">{''.join(blocks)}</main>{script}</body></html>"""
 
 
+
+# --------------------------------------------------------- Telegram (optional)
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+QUEUE = Path("telegram_queue.json")
+
+
+def queue_telegram(new_items):
+    """Remember the newest stories; they are posted after the site is live (see post_queue)."""
+    items = sorted(new_items, key=lambda x: x["when"] or datetime.min.replace(tzinfo=IST), reverse=True)[:5]
+    QUEUE.write_text(json.dumps([{"title": i["title"], "url": SITE_URL + i["page"]} for i in items if i.get("page")],
+                                ensure_ascii=False), encoding="utf-8")
+
+
+def post_queue():
+    if not (TG_TOKEN and TG_CHAT) or not QUEUE.exists():
+        return
+    posts = json.loads(QUEUE.read_text(encoding="utf-8"))
+    if not posts:
+        return
+    time.sleep(150)  # wait until GitHub Pages has published the new story pages
+    for post in reversed(posts):  # oldest first
+        body = json.dumps({"chat_id": TG_CHAT, "text": f"{post['title']}\n{post['url']}"}).encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data=body,
+                                     headers={"content-type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+            print(f"[telegram] posted: {post['title'][:40]}")
+        except Exception as e:
+            print(f"[warn] telegram: {e}", file=sys.stderr)
+        time.sleep(3)
+    QUEUE.unlink()
+
+
 # ---------------------------------------------------------------------- main
 def main():
     now = datetime.now(IST)
@@ -1199,7 +1249,9 @@ def main():
     for lang, latest in (("hi", "index.html"), ("en", "en.html")):
         data = collect(lang)
         photos = collect_photos(lang)
-        build_story_pages(photos[:25], lang)
+        new_items = build_story_pages(photos[:25], lang)
+        if lang == "hi":
+            queue_telegram(new_items)
         photos = [i for i in photos[:25] if not i.get("anon") or i.get("page")]
         total = sum(len(items) for _, _, items in data) + len(photos)
         if total == 0:
@@ -1229,4 +1281,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--post" in sys.argv:
+        post_queue()
+    else:
+        main()
