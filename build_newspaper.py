@@ -5,7 +5,9 @@ Uses only the Python standard library. News comes from Google News RSS
 (headlines + links to the original publishers). Output goes to ./docs,
 which GitHub Pages serves.
 """
+import hashlib
 import html
+import json
 import re
 import sys
 import time
@@ -15,6 +17,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 # ----------------------------------------------------------------- settings
@@ -37,6 +40,20 @@ SECTIONS = [
     ("weather", "मौसम", "Weather", "छत्तीसगढ़ मौसम", "Chhattisgarh weather"),
 ]
 
+
+# Local newspapers whose headlines we list in their own block (headlines link to the paper).
+# (name, website). Delete a line to drop a newspaper.
+NEWSPAPERS = {
+    "hi": [("दैनिक भास्कर", "bhaskar.com"), ("हरिभूमि", "haribhoomi.com"), ("नईदुनिया", "naidunia.jagran.com"),
+           ("देशबंधु", "deshbandhu.co.in"), ("अमर उजाला", "amarujala.com"), ("ईटीवी भारत", "etvbharat.com"),
+           ("IBC24", "ibc24.in"), ("लल्लूराम", "lalluram.com"), ("प्रभात खबर", "prabhatkhabar.com"),
+           ("नवभारत टाइम्स", "navbharattimes.indiatimes.com")],
+    "en": [("The Times of India", "timesofindia.indiatimes.com"), ("The Hitavada", "thehitavada.com"),
+           ("The Hindu", "thehindu.com"), ("Hindustan Times", "hindustantimes.com"),
+           ("ETV Bharat", "etvbharat.com"), ("Dainik Bhaskar", "bhaskar.com")],
+}
+MAX_PER_NEWSPAPER = 6
+
 UI = {
     "hi": dict(
         tag="छत्तीसगढ़ की आज की ख़बरें",
@@ -47,6 +64,10 @@ UI = {
         foot="सभी शीर्षक मूल प्रकाशकों से लिए गए हैं और उन्हीं की ख़बर से जुड़ते हैं। यह अंक हर सुबह अपने-आप बनता है।",
         more="आज की अन्य ख़बरें",
         pics="तस्वीरों में",
+        credit="यह खबर {source} से ली गई है। सर्वाधिकार {source} के पास सुरक्षित हैं।",
+        orig="मूल खबर यहाँ पढ़ें",
+        f_paper="अखबार", all_papers="सभी अखबार", f_city="शहर", all_cities="सभी शहर",
+        home="होम पर लौटें",
         hl="hi", ceid="IN:hi",
         months=["जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई",
                 "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर"],
@@ -61,6 +82,10 @@ UI = {
         foot="All headlines come from their original publishers and link to their reports. This edition is compiled automatically every morning.",
         more="More from today",
         pics="In pictures",
+        credit="This story is from {source}. All rights remain with {source}.",
+        orig="Read the original report",
+        f_paper="Newspaper", all_papers="All newspapers", f_city="City", all_cities="All cities",
+        home="Back to home",
         hl="en", ceid="IN:en",
         months=["January", "February", "March", "April", "May", "June", "July",
                 "August", "September", "October", "November", "December"],
@@ -123,7 +148,29 @@ def collect(lang):
             keep.append(it)
             if len(keep) >= MAX_PER_SECTION + (4 if sid == "top" else 0):
                 break
+        if sid in ("raipur", "bilaspur"):
+            for it in keep:
+                it["place"] = label
         result.append((sid, label, keep))
+    word = "छत्तीसगढ़" if lang == "hi" else "Chhattisgarh"
+    for n, (name, domain) in enumerate(NEWSPAPERS[lang]):
+        try:
+            items = fetch(f"{word} site:{domain}", lang)
+        except Exception as e:
+            print(f"[warn] {lang}/{name}: {e}", file=sys.stderr)
+            continue
+        keep, local_seen = [], set()
+        for it in items:
+            key = re.sub(r"\W+", "", it["title"].lower())[:60]
+            if key in local_seen:
+                continue
+            local_seen.add(key)
+            it["source"] = name
+            keep.append(it)
+            if len(keep) >= MAX_PER_NEWSPAPER:
+                break
+        if keep:
+            result.append((f"np{n}", name, keep))
     return result
 
 
@@ -131,24 +178,57 @@ def collect(lang):
 # ------------------------------------------------------- publisher photo feeds
 # Newspapers that gave permission to show their photos. Put a feed address OR a
 # normal news-section page address; the script finds the feed on its own.
-# (name, edition language, address, True only if the feed is already 100% Chhattisgarh news.
+# (name, edition language, address, only-Chhattisgarh?, show full story on our page?)
+# Set the last value to False for any newspaper whose permission covers only headlines/photos.
+# (only-Chhattisgarh: True only if the feed is already 100% Chhattisgarh news.
 #  False = keep only stories that mention Chhattisgarh or its cities)
+# Patrika publishes a feed for the whole state and one for each Chhattisgarh city/district.
+# (feed name, Hindi place name, English place name). Delete a line to drop that city.
+PATRIKA_PLACES = [
+    ("chhattisgarh-news", None, None),
+    ("raipur-news", "रायपुर", "Raipur"),
+    ("durg-news", "दुर्ग", "Durg"),
+    ("bhilai-news", "भिलाई", "Bhilai"),
+    ("bilaspur-news", "बिलासपुर", "Bilaspur"),
+    ("korba-news", "कोरबा", "Korba"),
+    ("raigarh-news", "रायगढ़", "Raigarh"),
+    ("rajnandgaon-news", "राजनांदगांव", "Rajnandgaon"),
+    ("jagdalpur-news", "जगदलपुर", "Jagdalpur"),
+    ("ambikapur-news", "अंबिकापुर", "Ambikapur"),
+    ("dhamtari-news", "धमतरी", "Dhamtari"),
+    ("mahasamund-news", "महासमुंद", "Mahasamund"),
+    ("janjgir-champa-news", "जांजगीर-चांपा", "Janjgir-Champa"),
+    ("mungeli-news", "मुंगेली", "Mungeli"),
+    ("kawardha-news", "कवर्धा", "Kawardha"),
+    ("balod-news", "बालोद", "Balod"),
+    ("bemetara-news", "बेमेतरा", "Bemetara"),
+    ("baloda-bazar-news", "बलौदा बाजार", "Baloda Bazar"),
+    ("gariaband-news", "गरियाबंद", "Gariaband"),
+    ("kanker-news", "कांकेर", "Kanker"),
+    ("kondagaon-news", "कोंडागांव", "Kondagaon"),
+    ("narayanpur-news", "नारायणपुर", "Narayanpur"),
+    ("dantewada-news", "दंतेवाड़ा", "Dantewada"),
+    ("sukma-news", "सुकमा", "Sukma"),
+    ("bijapur-news", "बीजापुर", "Bijapur"),
+    ("surajpur-news", "सूरजपुर", "Surajpur"),
+    ("koria-news", "कोरिया", "Koria"),
+    ("balrampur-chattisgarh-news", "बलरामपुर", "Balrampur"),
+    ("jashpur-nagar-news", "जशपुर", "Jashpur"),
+]
+# (name, edition language, feed address, only-Chhattisgarh?, show full story on our page?, place)
+# Set "show full story" to False for a newspaper whose permission covers only headlines/photos.
 PHOTO_SOURCES = [
-    # Patrika's own Chhattisgarh feeds (listed on https://www.patrika.com/rss)
-    ("Patrika", "hi", "https://cms.patrika.com/googlefeed/blog/location/chhattisgarh-news", True),
-    ("Patrika", "hi", "https://cms.patrika.com/googlefeed/blog/location/raipur-news", True),
-    ("Patrika", "hi", "https://cms.patrika.com/googlefeed/blog/location/durg-news", True),
-    ("Patrika", "hi", "https://cms.patrika.com/googlefeed/blog/location/bhilai-news", True),
-    ("Patrika", "hi", "https://cms.patrika.com/googlefeed/blog/location/bilaspur-news", True),
-    # Loktej's Chhattisgarh feed (updated only now and then)
-    ("Loktej", "en", "https://english.loktej.com/tag/310/rss", True),
-    # To add more newspapers: ask them for their RSS feed link and add a line here.
+    ("Patrika", "hi", f"https://cms.patrika.com/googlefeed/blog/location/{slug}", True, True, (hi, en))
+    for slug, hi, en in PATRIKA_PLACES
+] + [
+    ("Loktej", "en", "https://english.loktej.com/tag/310/rss", True, False, None),
+    # To add another newspaper: ask them for their RSS feed link and add a line here.
 ]
 CG_WORDS = ["छत्तीसगढ़", "छत्तीसगढ", "रायपुर", "भिलाई", "दुर्ग", "बिलासपुर", "बस्तर", "रायगढ़", "कोरबा",
             "chhattisgarh", "raipur", "bhilai", "durg", "bilaspur", "bastar", "raigarh", "korba"]
 IMG_RE = re.compile(r"<img[^>]+src=[\"']([^\"']+)[\"']", re.I)
 LINK_TAG_RE = re.compile(r"<link[^>]+>", re.I)
-MAX_PHOTOS_PER_SOURCE = 8
+MAX_PHOTOS_PER_SOURCE = 4
 
 
 def _get(url, timeout=25):
@@ -245,11 +325,23 @@ def parse_photo_feed(data, source, cg_only):
 
 def collect_photos(lang):
     lists = []
-    for name, l, url, cg_only in PHOTO_SOURCES:
+    for name, l, url, full in PAGE_SOURCES:
+        if l != lang:
+            continue
+        try:
+            items = read_listing(url, name, full)
+            print(f"[photos] {name} (page): {len(items)} stories with photos")
+            lists.append(items)
+        except Exception as e:
+            print(f"[warn] page {name}: {e}", file=sys.stderr)
+    for name, l, url, cg_only, full, place in PHOTO_SOURCES:
         if l != lang:
             continue
         try:
             items = parse_photo_feed(find_feed(url), name, cg_only)
+            for it in items:
+                it["full"] = full
+                it["place"] = (place[0] if lang == "hi" else place[1]) if place else ""
             print(f"[photos] {name}: {len(items)} stories with photos")
             lists.append(items)
         except Exception as e:  # a broken source must never break the edition
@@ -264,6 +356,243 @@ def collect_photos(lang):
                     merged.append(x[i])
         i += 1
     return merged
+
+
+
+
+# ------------------------------------------- newspapers read from their web pages
+# For newspapers without an RSS feed: the script opens their Chhattisgarh news page, follows the
+# story links, and reads each story's headline, photo and text. Only use newspapers that gave you
+# written permission. (name, edition language, news-section page, show full story on our page?)
+# Pages marked "check" were not tested yet: the build log says whether each one worked.
+PAGE_SOURCES = [
+    ("Haribhoomi", "hi", "https://www.haribhoomi.com/state-local/chhattishgarh/news", True),
+    ("Prabhat Khabar", "hi", "https://www.prabhatkhabar.com/chhattisgarh", True),
+    ("Dainik Bhaskar", "hi", "https://www.bhaskar.com/local/chhattisgarh/", True),      # check
+    ("Naidunia", "hi", "https://naidunia.jagran.com/chhattisgarh", True),                # check
+    ("Deshbandhu", "hi", "https://www.deshbandhu.co.in/chhattisgarh", True),             # check
+    ("IBC24", "hi", "https://www.ibc24.in/chhattisgarh", True),                          # check
+]
+MAX_PAGE_STORIES = 5
+SKIP_FIRST_SEGMENTS = {"tag", "tags", "topic", "topics", "author", "authors", "video", "videos", "web-stories",
+                       "photos", "photo-gallery", "search", "about-us", "privacy-policy", "contact-us", "epaper"}
+
+
+class _Links(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.cur = None
+        self.found = []
+
+    def handle_starttag(self, t, a):
+        a = dict(a)
+        if t == "a" and a.get("href"):
+            self.cur = {"href": a["href"], "text": [], "title": a.get("title", "")}
+        elif t == "img" and self.cur is not None:
+            self.cur["title"] = self.cur["title"] or a.get("alt", "")
+
+    def handle_endtag(self, t):
+        if t == "a" and self.cur is not None:
+            self.found.append((self.cur["href"], " ".join("".join(self.cur["text"]).split()), self.cur["title"]))
+            self.cur = None
+
+    def handle_data(self, d):
+        if self.cur is not None:
+            self.cur["text"].append(d)
+
+
+def candidate_links(page, base_url):
+    host = urllib.parse.urlparse(base_url).netloc.replace("www.", "")
+    base_path = urllib.parse.urlparse(base_url).path.rstrip("/")
+    parser = _Links()
+    parser.feed(page)
+    seen, out = set(), []
+    for href, text, title in parser.found:
+        url = urllib.parse.urljoin(base_url, html.unescape(href)).split("#")[0]
+        u = urllib.parse.urlparse(url)
+        net = u.netloc.replace("www.", "")
+        if not (net == host or net.endswith("." + host)):
+            continue
+        segs = [x for x in u.path.split("/") if x]
+        if not segs or segs[0].lower() in SKIP_FIRST_SEGMENTS or u.path.rstrip("/") == base_path:
+            continue
+        if len(u.path) < 25 and not re.search(r"\d{5,}", u.path):
+            continue
+        if max(len(text), len(title)) < 20:
+            continue
+        key = u._replace(query="").geturl()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(url)
+    return out
+
+
+def _meta(page, *names):
+    for n in names:
+        for pat in (r"<meta[^>]+(?:property|name)=[\"']%s[\"'][^>]*content=[\"']([^\"']*)",
+                    r"<meta[^>]+content=[\"']([^\"']*)[\"'][^>]*(?:property|name)=[\"']%s[\"']"):
+            m = re.search(pat % re.escape(n), page, re.I)
+            if m and m.group(1).strip():
+                return html.unescape(m.group(1).strip())
+    return ""
+
+
+def _clean_title(title, name, host):
+    brand = {name.lower(), host.split(".")[0].lower()}
+    for sep in (" | ", " - ", " – ", " : "):
+        if sep in title:
+            head, tail = title.rsplit(sep, 1)
+            if len(head) >= 15 and len(tail) <= 30 and (sep == " | " or any(b in tail.lower() for b in brand)):
+                title = head
+    return title.strip()
+
+
+def read_listing(url, name, full):
+    host = urllib.parse.urlparse(url).netloc.replace("www.", "")
+    links = candidate_links(_get(url).decode("utf-8", "ignore"), url)
+    out = []
+    for link in links[: MAX_PAGE_STORIES * 3]:
+        if len(out) >= MAX_PAGE_STORIES:
+            break
+        try:
+            time.sleep(1)
+            page = _get(link).decode("utf-8", "ignore")
+        except Exception as e:
+            print(f"[warn] page {name}: {e}", file=sys.stderr)
+            continue
+        title = _clean_title(html.unescape(_meta(page, "og:title", "twitter:title")), name, host)
+        img = _meta(page, "og:image", "twitter:image")
+        if not (title and img and len(title) >= 15):
+            continue
+        img = urllib.parse.urljoin(link, img).replace("http://", "https://", 1)
+        when = _parse_when(_meta(page, "article:published_time", "datePublished", "og:updated_time"))
+        if when and datetime.now(IST) - when > timedelta(days=3):
+            continue
+        out.append({"title": title, "link": link, "source": name, "when": when, "image": img,
+                    "full": full, "place": "", "paras": paragraphs_from_html(page) if full else None})
+    return out
+
+
+# ---------------------------------------------------------- full story pages
+class _Paras(HTMLParser):
+    SKIP = {"script", "style", "nav", "footer", "header", "aside", "form", "noscript", "svg"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip = self.art = 0
+        self.p = None
+        self.in_art, self.all = [], []
+
+    def handle_starttag(self, t, a):
+        if t in self.SKIP:
+            self.skip += 1
+        elif t == "article":
+            self.art += 1
+        elif t == "p" and not self.skip:
+            self.p = []
+
+    def handle_endtag(self, t):
+        if t in self.SKIP and self.skip:
+            self.skip -= 1
+        elif t == "article" and self.art:
+            self.art -= 1
+        elif t == "p" and self.p is not None:
+            txt = " ".join("".join(self.p).split())
+            self.p = None
+            if len(txt) >= 25:
+                self.all.append(txt)
+                if self.art:
+                    self.in_art.append(txt)
+
+    def handle_data(self, d):
+        if self.p is not None and not self.skip:
+            self.p.append(d)
+
+
+def extract_article(url):
+    """Return the story as a list of paragraphs, or None if it can't be read cleanly."""
+    return paragraphs_from_html(_get(url).decode("utf-8", "ignore"))
+
+
+def paragraphs_from_html(page):
+    paras = []
+    for blob in re.findall(r"<script[^>]+application/ld\+json[^>]*>(.*?)</script>", page, re.S | re.I):
+        try:
+            data = json.loads(blob)
+        except Exception:
+            continue
+        stack = [data]
+        while stack and not paras:
+            d = stack.pop()
+            if isinstance(d, list):
+                stack.extend(d)
+            elif isinstance(d, dict):
+                body = d.get("articleBody")
+                if isinstance(body, str) and len(body) > 300:
+                    body = html.unescape(re.sub(r"<[^>]+>", "\n", body))
+                    paras = [" ".join(x.split()) for x in body.split("\n") if x.strip()]
+                else:
+                    stack.extend(d.values())
+        if paras:
+            break
+    if not paras:
+        p = _Paras()
+        p.feed(page)
+        paras = p.in_art or p.all
+    paras = paras[:80]
+    return paras if len(" ".join(paras)) >= 400 else None
+
+
+def render_story(lang, it, paras):
+    u = UI[lang]
+    home = "index.html" if lang == "hi" else "en.html"
+    body = "".join(f"<p>{esc(x)}</p>" for x in paras)
+    img = (f"<img src='{esc(it['image'])}' alt='' referrerpolicy='no-referrer' onerror=\"this.remove()\">"
+           if it.get("image") else "")
+    when = f"{nice_date(it['when'], lang)}, {hhmm(it['when'])}" if it.get("when") else ""
+    credit = esc(u["credit"].format(source=it["source"]))
+    return f"""<!doctype html>
+<html lang="{lang}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(it['title'])} | {esc(SITE_NAME[lang])}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="{FONTS}">
+<style>{CSS}</style></head><body>
+<header class="mast"><div class="wrap"><div class="bar"><a href="../{home}"><b>{esc(SITE_NAME[lang])}</b></a>
+<nav><a href="../{home}">{esc(u['home'])}</a></nav></div></div></header>
+<main class="wrap"><article class="story">
+<h1>{esc(it['title'])}</h1>
+<div class="meta"><b>{esc(it['source'])}</b>{' &nbsp;|&nbsp; ' + esc(when) if when else ''}</div>
+{img}{body}
+<div class="credit"><p>{credit}</p>
+<p><a href="{esc(it['link'])}" target="_blank" rel="noopener noreferrer"><b>{esc(u['orig'])}</b></a></p></div>
+</article></main></body></html>"""
+
+
+def build_story_pages(items, lang):
+    d = OUT / "story"
+    d.mkdir(parents=True, exist_ok=True)
+    for it in items:
+        if not it.get("full"):
+            continue
+        sid = hashlib.sha1(it["link"].encode()).hexdigest()[:12]
+        f = d / f"{sid}.html"
+        if not f.exists():
+            try:
+                paras = it.get("paras")
+                if "paras" not in it:
+                    time.sleep(1)
+                    paras = extract_article(it["link"])
+            except Exception as e:
+                print(f"[warn] story {it['source']}: {e}", file=sys.stderr)
+                continue
+            if not paras:
+                print(f"[info] story kept as a link (text not readable): {it['link']}")
+                continue
+            f.write_text(render_story(lang, it, paras), encoding="utf-8")
+            print(f"[story] saved: {it['title'][:50]}")
+        it["page"] = f"story/{sid}.html"
 
 
 # ----------------------------------------------------------------- rendering
@@ -288,6 +617,17 @@ h1.name{margin:6px 0 2px;text-align:center;font:700 clamp(38px,8vw,76px)/1.15 'N
 .card img{aspect-ratio:16/10;margin-bottom:8px}
 .sec.wide{grid-column:1/-1}
 .pics{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:22px 26px;padding-top:14px}
+.story{max-width:720px;margin:0 auto;padding:30px 0 50px}
+.story h1{font:700 clamp(26px,5vw,38px)/1.35 'Noto Serif Devanagari','Source Serif 4',Georgia,serif;margin:0 0 10px}
+.story img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;margin:16px 0 20px;background:#dbe2d2}
+.story p{font-size:19px;line-height:1.85;margin:0 0 18px}
+.credit{margin-top:34px;padding:14px 18px;border-left:5px solid var(--green);background:var(--card)}
+.credit p{font-size:16px;margin:4px 0;color:var(--mute)}
+.credit a{color:var(--red)}
+.filters{display:flex;gap:10px 22px;flex-wrap:wrap;padding:16px 0 0}
+.filters label{font-size:15px;color:var(--mute)}
+.filters select{margin-left:8px;font:inherit;padding:6px 10px;border:1px solid var(--rule);background:var(--card);color:var(--ink);border-radius:4px;max-width:62vw}
+[hidden]{display:none!important}
 .banner{display:block;width:100%;height:clamp(84px,14vw,150px)}
 .dateline{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--rule);padding:8px 0 10px;font-size:15px;font-weight:600}
 .front{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:36px;padding:28px 0 8px}
@@ -330,6 +670,17 @@ FONTS = ("https://fonts.googleapis.com/css2?family=Hind:wght@400;600"
          "&family=Noto+Serif+Devanagari:wght@600;700&family=Source+Serif+4:wght@600;700&display=swap")
 
 
+FILTER_JS = """<script>
+(function(){var fs=document.getElementById('fs'),fp=document.getElementById('fp');if(!fs||!fp)return;
+function run(){var s=fs.value,p=fp.value;
+document.querySelectorAll('.fi').forEach(function(e){e.hidden=!((!s||e.dataset.s===s)&&(!p||e.dataset.p===p));});
+document.querySelectorAll('section.sec').forEach(function(c){var a=c.querySelectorAll('.fi');if(!a.length)return;
+var any=false;a.forEach(function(e){if(!e.hidden)any=true;});c.hidden=!any;});
+var f=document.querySelector('.front');if(f){f.hidden=(s||p)&&!f.querySelector('.fi:not([hidden])');}}
+fs.onchange=run;fp.onchange=run;})();
+</script>"""
+
+
 def esc(s):
     return html.escape(s, quote=True)
 
@@ -342,13 +693,19 @@ def meta(it):
     parts = []
     if it["source"]:
         parts.append(f"<b>{esc(it['source'])}</b>")
+    if it.get("place"):
+        parts.append(esc(it["place"]))
     if it["when"]:
         parts.append(hhmm(it["when"]))
     return f"<div class='meta'>{' &nbsp;|&nbsp; '.join(parts)}</div>" if parts else ""
 
 
+def fa(it):
+    return f" data-s='{esc(it.get('source', ''))}' data-p='{esc(it.get('place', ''))}'"
+
+
 def li(it):
-    return (f"<li><a href='{esc(it['link'])}' target='_blank' rel='noopener noreferrer'>"
+    return (f"<li class='fi'{fa(it)}><a href='{esc(it['link'])}' target='_blank' rel='noopener noreferrer'>"
             f"<span class='t'>{esc(it['title'])}</span>{meta(it)}</a></li>")
 
 
@@ -359,8 +716,15 @@ def pic(it):
             f"onerror=\"this.remove()\">")
 
 
-def card(it):
-    return (f"<a class='card' href='{esc(it['link'])}' target='_blank' rel='noopener noreferrer'>"
+def href(it, base=""):
+    if it.get("page"):
+        return base + it["page"], ""
+    return it["link"], " target='_blank' rel='noopener noreferrer'"
+
+
+def card(it, base=""):
+    h, t = href(it, base)
+    return (f"<a class='card fi'{fa(it)} href='{esc(h)}'{t}>"
             f"{pic(it)}<span class='t'>{esc(it['title'])}</span>{meta(it)}</a>")
 
 
@@ -381,20 +745,40 @@ def render(lang, data, now, base="", photos=None):
 
     front = ""
     if lead:
+        lh, lt = href(lead, base)
         front = (f"<div class='front'><article class='lead'>"
-                 f"<a href='{esc(lead['link'])}' target='_blank' rel='noopener noreferrer'>"
+                 f"<a href='{esc(lh)}'{lt}>"
                  f"{pic(lead)}<h2>{esc(lead['title'])}</h2>{meta(lead)}</a></article>"
                  f"<aside class='side'><ul class='list'>{''.join(li(i) for i in side)}</ul></aside></div>")
 
+
+    srcs, places = {}, {}
+    for it in list(photos) + [i for _, _, items in data for i in items]:
+        if it.get("source"):
+            srcs[it["source"]] = srcs.get(it["source"], 0) + 1
+        if it.get("place"):
+            places[it["place"]] = places.get(it["place"], 0) + 1
+
+    def opts(d):
+        return "".join(f"<option value='{esc(k)}'>{esc(k)} ({v})</option>"
+                       for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))[:60])
+
+    filters = (f"<div class='filters'><label>{esc(u['f_paper'])}<select id='fs'>"
+               f"<option value=''>{esc(u['all_papers'])}</option>{opts(srcs)}</select></label>"
+               f"<label>{esc(u['f_city'])}<select id='fp'><option value=''>{esc(u['all_cities'])}</option>"
+               f"{opts(places)}</select></label></div>")
+
     blocks = []
-    if photos[1:10]:
-        cards = ''.join(card(i) for i in photos[1:10])
+    if photos[1:25]:
+        cards = ''.join(card(i, base) for i in photos[1:25])
         blocks.append(f"<section class='sec wide'><h3 class='sh'>{esc(u['pics'])}</h3><div class='pics'>{cards}</div></section>")
     if more:
         blocks.append(f"<section class='sec'><h3 class='sh'>{esc(u['more'])}</h3>"
                       f"<ul class='list'>{''.join(li(i) for i in more)}</ul></section>")
     for sid, label, items in data:
         if sid == "top":
+            continue
+        if not items and sid.startswith("np"):
             continue
         body = (f"<ul class='list'>{''.join(li(i) for i in items)}</ul>" if items
                 else f"<p class='empty'>{esc(u['empty'])}</p>")
@@ -415,8 +799,9 @@ def render(lang, data, now, base="", photos=None):
 <p class="tag">{esc(u['tag'])}</p>
 <div class="dateline"><span>{esc(nice_date(now, lang))}</span><span>{esc(u['updated'])}: {now.strftime('%H:%M')} IST</span></div>
 </div>{BANNER}</header>
-<main class="wrap">{front}<div class="grid">{''.join(blocks)}</div></main>
+<main class="wrap">{filters}{front}<div class="grid">{''.join(blocks)}</div></main>
 <footer><div class="wrap">{esc(u['foot'])}</div></footer>
+{FILTER_JS}
 </body></html>"""
 
 
@@ -453,6 +838,7 @@ def main():
     for lang, latest in (("hi", "index.html"), ("en", "en.html")):
         data = collect(lang)
         photos = collect_photos(lang)
+        build_story_pages(photos[:25], lang)
         total = sum(len(items) for _, _, items in data) + len(photos)
         if total == 0:
             print(f"[error] no stories for {lang}; keeping the previous edition", file=sys.stderr)
