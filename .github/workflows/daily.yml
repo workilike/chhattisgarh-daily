@@ -22,7 +22,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install fonts and image tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fonts-noto-core libfribidi0
+          pip install pillow
       - name: Build newspaper
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python build_newspaper.py
       - name: Save edition to the repo
         run: |
