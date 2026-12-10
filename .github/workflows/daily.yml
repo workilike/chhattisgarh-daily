@@ -2,8 +2,7 @@ name: Build daily edition
 
 on:
   schedule:
-    - cron: "37 23 * * *"   # 5:07 AM India time (main run, early so it is ready by 6)
-    - cron: "37 0 * * *"    # 6:07 AM India time (backup run)
+    - cron: "7 * * * *"      # every hour, at 7 minutes past
   workflow_dispatch:         # lets you run it by hand from the Actions tab
 
 permissions:
@@ -36,6 +35,11 @@ jobs:
           git config user.name "Chhattisgarh Daily Bot"
           git config user.email "bot@users.noreply.github.com"
           git add docs
-          git diff --staged --quiet || git commit -m "Edition $(date -u +%F)"
+          git diff --staged --quiet || git commit -m "Update $(date -u +%F-%H%M)"
           git pull --rebase
           git push
+      - name: Post new stories to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python build_newspaper.py --post
